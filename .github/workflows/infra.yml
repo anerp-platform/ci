@@ -1,10 +1,11 @@
 # anerp 客户项目的基础设施（可复用 workflow）。客户项目的 .github/workflows/infra.yml 用
 #   uses: anerp-platform/ci/.github/workflows/infra.yml@v<平台版本>
 # 调用它：改 infra/ 的 PR 上 terraform plan，并把结果评论到 PR（一条评论，每次推送原地更新）；
-# 合并到 main 后按 main 当前的代码重新 plan 再 apply（#13 决定 99、100）。
-# AWS 凭证经 GitHub OIDC 扮演账号初始化建的角色（PR 只能扮演只读的 plan 角色，main 才能扮演 apply 角色），仓库里不存 AWS 密钥。
+# 合并到 main 后按 main 当前的代码重新 plan 再 apply（#13 决定 99、100）。prod 不在 main 上 apply：打版本标签（v*）时
+# 客户的 ci.yml 用 apply-on: version-tag 调用它，按标签的代码 plan 再 apply（#284）。
+# AWS 凭证经 GitHub OIDC 扮演账号初始化建的角色（PR 只能扮演只读的 plan 角色，main 才能扮演 apply 角色；prod 账号是版本标签），仓库里不存 AWS 密钥。
 # 模块从私有的平台仓库按版本标签拉取，用只读令牌认证：令牌只经环境变量交给 git，不写进文件和日志。
-# 仓库还没有角色的 secret（AWS 还没初始化）时跳过并在日志里说明，不失败（决定 101）。
+# 仓库还没有角色的 secret（AWS 还没初始化）时跳过并在日志里说明，不失败（决定 101）。每个环境调用一次（客户的 dev 和 prod 在不同账号，prod 传自己的 secret）。
 # 源码在平台仓库的 ci/ 目录，平台发版时同步到 anerp-platform/ci 并打同样的版本标签。
 name: anerp infra
 
@@ -19,6 +20,10 @@ on:
         description: 环境所在的 AWS 区域（和 infra/envs/<环境名>/main.tf 里的一致）
         type: string
         default: eu-west-2
+      apply-on:
+        description: 在哪里 apply：main（dev，合并到 main 后）或 version-tag（prod，打版本标签 v* 时；prod 账号的 apply 角色只信任版本标签）
+        type: string
+        default: main
       terraform-version:
         type: string
         default: 1.15.5
@@ -35,6 +40,13 @@ on:
       TF_STATE_BUCKET:
         description: 账号初始化建的状态桶（anerp-tfstate-<账号 ID>）
         required: false
+      AWS_PROD_DEPLOY_ROLE_ARN:
+        description: 只给 dev：prod 的部署角色。dev 的镜像仓库允许它读（Terraform 变量 prod_deploy_role_arn），prod 发布时按 digest 复制 dev 部署过的镜像
+        required: false
+    outputs:
+      ready:
+        description: AWS 初始化好了、这次运行了 plan（和 apply）；没初始化、跳过时是 false
+        value: ${{ jobs.terraform.outputs.ready }}
 
 permissions:
   contents: read
@@ -45,25 +57,46 @@ jobs:
   terraform:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      ready: ${{ steps.bootstrap.outputs.ready }}
     env:
+      ENVIRONMENT: ${{ inputs.environment }}
       DIR: infra/envs/${{ inputs.environment }}
-      # PR 上只 plan；推到 main（或在 main 上手动运行）才 apply
+      # PR 上只 plan；推到 main（或在 main 上手动运行）、prod 打版本标签时才 apply
       MODE: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
+      APPLY_ON: ${{ inputs.apply-on }}
       ROLE_ARN: ${{ github.event_name == 'pull_request' && secrets.AWS_PLAN_ROLE_ARN || secrets.AWS_APPLY_ROLE_ARN }}
       TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      # 环境里没有这个变量（prod，或还没升级的 dev）时 Terraform 忽略它
+      TF_VAR_prod_deploy_role_arn: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
       TF_IN_AUTOMATION: 'true'
       TF_INPUT: 'false'
     steps:
       - name: Check the AWS bootstrap
         id: bootstrap
         run: |
-          if [ "$MODE" = apply ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::apply only runs on main (the apply role trusts only main); this run is on ${GITHUB_REF}."
-            exit 1
+          if [ "$MODE" = apply ]; then
+            case "${APPLY_ON}:${GITHUB_REF}" in
+              main:refs/heads/main | version-tag:refs/tags/v*) ;;
+              version-tag:*)
+                echo "::error::apply of ${ENVIRONMENT} only runs on version tags v* (its apply role trusts only version tags); this run is on ${GITHUB_REF}."
+                exit 1
+                ;;
+              main:*)
+                echo "::error::apply only runs on main (the apply role trusts only main); this run is on ${GITHUB_REF}."
+                exit 1
+                ;;
+              *)
+                echo "::error::apply-on is main or version-tag, not ${APPLY_ON}."
+                exit 1
+                ;;
+            esac
           fi
           if [ -z "$ROLE_ARN" ] || [ -z "$TF_STATE_BUCKET" ]; then
-            role=$([ "$MODE" = plan ] && echo AWS_PLAN_ROLE_ARN || echo AWS_APPLY_ROLE_ARN)
-            echo "::notice::Skipped: AWS is not bootstrapped for this repository yet (secret ${role} or TF_STATE_BUCKET is not set). See docs/aws-bootstrap.md in the platform repository."
+            # 调用方仓库里的 secret 名：dev 不带环境名（AWS_PLAN_ROLE_ARN），其他环境带（prod：AWS_PROD_PLAN_ROLE_ARN、TF_PROD_STATE_BUCKET）
+            prefix=$([ "$ENVIRONMENT" = dev ] || echo "$ENVIRONMENT" | tr 'a-z-' 'A-Z_' | sed 's/$/_/')
+            role="AWS_${prefix}$([ "$MODE" = plan ] && echo PLAN || echo APPLY)_ROLE_ARN"
+            echo "::notice::Skipped: AWS is not bootstrapped for the ${ENVIRONMENT} environment of this repository yet (secret ${role} or TF_${prefix}STATE_BUCKET is not set). See docs/aws-bootstrap.md in the platform repository."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -114,6 +147,7 @@ jobs:
         env:
           PLAN_FILE: ${{ runner.temp }}/plan.txt
           ENVIRONMENT: ${{ inputs.environment }}
+          APPLY_ON: ${{ inputs.apply-on }}
         with:
           script: |
             const fs = require('node:fs');
@@ -150,7 +184,7 @@ jobs:
               '```',
               '</details>',
               '',
-              `[Run log](${run}) · applied after merge to main`,
+              `[Run log](${run}) · ${process.env.APPLY_ON === 'version-tag' ? 'applied when a version tag (v*) is pushed' : 'applied after merge to main'}`,
             ].join('\n');
 
             const { owner, repo } = context.repo;

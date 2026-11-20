@@ -145,6 +145,7 @@ jobs:
             jq -r .summary "$report"
             echo '```'
           } > "$body"
+          # manualCount 含配置提醒（要客户填的值，如报警的收件地址）：有提醒时也不自动合并，打标签让客户填上
           url=$(gh pr create --base "$BASE" --head "$BRANCH" --title "Upgrade the platform to ${VERSION}" --body-file "$body")
           echo "url=${url}" >> "$GITHUB_OUTPUT"
           if [ "$(jq -r .passed "$report")" = true ] && [ "$(jq -r .manualCount "$report")" = 0 ]; then
@@ -205,7 +206,7 @@ jobs:
           if [ "$CLEAN" = true ]; then
             reason="The upgrade itself passed, but the PR's checks failed or the PR could not be merged (see the checks and the workflow run)."
           else
-            reason="anerp upgrade did not pass on its own: a step failed or a change has to be made by hand (see \"Steps\" and \"Needs a manual change\" in the summary above)."
+            reason="anerp upgrade did not pass on its own: a step failed, a change has to be made by hand or a setting has to be filled in (see \"Steps\", \"needs a manual change\" and \"needs a setting filled in\" in the summary above)."
           fi
           gh pr comment "$URL" --body "${reason}
 

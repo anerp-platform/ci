@@ -32,15 +32,23 @@ PR 和推到 main 时，单元测试只跑改动的包和经 package.json 依赖
 
 ## infra.yml
 
-客户项目的 `.github/workflows/infra.yml`（`anerp init` 生成）调用它：改 `infra/` 的 PR 上 `terraform plan` 并把结果评论到 PR（一条评论，每次推送原地更新），合并到 main 后重新 plan 再 apply 到 dev。经 GitHub OIDC 扮演账号初始化建的角色，仓库里不存 AWS 密钥；仓库还没有角色的 secret 时跳过并在日志里说明。
+客户项目的 `.github/workflows/infra.yml`（`anerp init` 生成）调用它：改 `infra/` 的 PR 上 `terraform plan` 并把结果评论到 PR（一条评论，每次推送原地更新），合并到 main 后重新 plan 再 apply 到 dev。prod 在这里只在 PR 上 plan（和 dev 同时）；打版本标签（`v*`）时由客户的 `ci.yml` 以 `apply-on: version-tag` 调用，apply prod。经 GitHub OIDC 扮演账号初始化建的角色，仓库里不存 AWS 密钥；仓库还没有角色的 secret 时跳过并在日志里说明。
 
-输入：`environment`（默认 `dev`，对应 `infra/envs/<环境名>/`）、`aws-region`（默认 `eu-west-2`）、`terraform-version`。secret：`ANERP_READ_TOKEN`（从平台仓库拉模块）、`AWS_PLAN_ROLE_ARN`、`AWS_APPLY_ROLE_ARN`、`TF_STATE_BUCKET`。
+输入：`environment`（默认 `dev`，对应 `infra/envs/<环境名>/`）、`apply-on`（`main`，默认；或 `version-tag`：只在 `v*` 标签上 apply，prod 账号的 apply 角色只信任版本标签）、`aws-region`（默认 `eu-west-2`）、`terraform-version`。secret：`ANERP_READ_TOKEN`（从平台仓库拉模块）、`AWS_PLAN_ROLE_ARN`、`AWS_APPLY_ROLE_ARN`、`TF_STATE_BUCKET`，以及只给 dev 的 `AWS_PROD_DEPLOY_ROLE_ARN`（交给 Terraform 变量 `prod_deploy_role_arn`：dev 的镜像仓库允许 prod 的部署角色读）。输出 `ready`：这次运行了（没跳过）。
 
 ## deploy.yml
 
-客户项目的 `ci.yml` 在 main 上的检查通过后调用它，部署到 dev：构建 api、web 镜像（标签是 commit SHA，默认在 `ubuntu-24.04-arm` 上构建）→ 镜像大小上限 → Trivy 扫描（高危及以上、有修复版本的阻断）→ 推到 ECR → `anerp deploy release`（迁移 → 冒烟账号 → 滚动更新 → 冒烟测试，失败回滚）。经 GitHub OIDC 扮演部署角色；仓库还没有 `AWS_DEPLOY_ROLE_ARN` 时跳过并在日志里说明。
+客户项目的 `ci.yml` 在 main 上的检查通过后调用它，部署到 dev：构建 api、web 镜像（标签是 commit SHA，默认在 `ubuntu-24.04-arm` 上构建）→ 镜像大小上限 → Trivy 扫描（高危及以上、有修复版本的阻断）→ 推到 ECR → `anerp deploy release --mark`（迁移 → 冒烟账号 → 滚动更新 → 冒烟测试，失败回滚；都通过了才给这两个镜像加标记 `dev-ok-<commit SHA>`）。经 GitHub OIDC 扮演部署角色；仓库还没有 `AWS_DEPLOY_ROLE_ARN` 时跳过并在日志里说明。
 
-输入：`name`（环境前缀，如 `acme-dev`）、`aws-region`（默认 `eu-west-2`）、`runner`（默认 `ubuntu-24.04-arm`，CPU 架构要和环境一致）、`api-max-mb`（默认 400）、`web-max-mb`（默认 250）、`node-version`。secret：`ANERP_READ_TOKEN`、`AWS_DEPLOY_ROLE_ARN`。
+输入：`name`（环境前缀，如 `acme-dev`）、`aws-region`（默认 `eu-west-2`）、`runner`（默认 `ubuntu-24.04-arm`，CPU 架构要和环境一致）、`api-max-mb`（默认 400）、`web-max-mb`（默认 250）、`node-version`、`environment`（默认 `dev`，用在跳过时的说明里）。secret：`ANERP_READ_TOKEN`、`AWS_DEPLOY_ROLE_ARN`。
+
+**按版本标签发布到 prod**（传 `source-name`，如 `acme-dev`）：客户的 `ci.yml` 在推送 `v*` 标签、检查通过后调用，不构建：
+
+1. 在 dev 的镜像仓库里找这个提交的 api、web 镜像上 dev 发布成功的标记 `dev-ok-<commit SHA>`，没有就拒绝（dev 没部署过这个提交，或者 dev 的发布失败了）；
+2. 用 crane（按固定的校验和下载）把它们按 digest 原样复制到 prod 的仓库；
+3. 和 dev 一样 `anerp deploy release`（不加标记）。
+
+扮演的是 prod 的部署角色（`AWS_DEPLOY_ROLE_ARN` 传 prod 的，prod 账号里只有版本标签能扮演）。dev 的仓库策略允许它读；dev 的账号 ID 取自 secret `AWS_SOURCE_DEPLOY_ROLE_ARN`（dev 的部署角色 ARN，不扮演它）。`source-aws-region` 默认和 `aws-region` 一样。`check-only: true` 只做第 1 步：客户的 `ci.yml` 先检查，再 apply prod，再发布。输出 `ready`：这次运行了（没跳过）。
 
 ## upgrade.yml
 

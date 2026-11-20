@@ -5,9 +5,17 @@
 # 2. 镜像大小上限（超过时列出和当前部署的镜像比增长最多的依赖）和 Trivy 扫描（高危及以上、有修复版本的阻断）；
 # 3. 推到 ECR；
 # 4. anerp deploy release：注册任务定义 → 迁移（失败就停，服务不更新）→ 冒烟账号 → 滚动更新 api、web、worker（断路器回滚）
-#    → 经 CloudFront 冒烟测试（失败回滚到上一个任务定义）。
+#    → 经 CloudFront 冒烟测试（失败回滚到上一个任务定义，并发到环境的报警主题 <name>-alarms，#287）；
+# 5. 都通过了才给这两个镜像加上标记 dev-ok-<commit SHA>（--mark，#291）：只有它们能按版本标签发布到 prod。失败的发布不加。
 # AWS 凭证经 GitHub OIDC 扮演账号初始化建的部署角色（只信任 main，权限按资源收窄），仓库里不存 AWS 密钥；
 # 仓库还没有部署角色的 secret 时跳过并在日志里说明。
+#
+# 按版本标签发布到 prod（#284，传 source-name）：不构建，用 dev 成功发布过的镜像。
+# 1. 在 dev 的镜像仓库里找这个提交发布成功的标记（dev-ok-<commit SHA>），没有就拒绝：dev 没部署过这个提交，或者 dev 的发布失败了；
+# 2. 用 crane（按发布的校验和下载）把它们按 digest 原样复制到 prod 的仓库，不重新构建；
+# 3. 和 dev 一样 anerp deploy release（迁移、滚动更新、冒烟，失败回滚）。
+# 扮演的是 prod 的部署角色（prod 账号里只信任版本标签）；dev 的仓库策略允许它读（registry 模块的 reader_role_arns）。
+# check-only 只做第 1 步：客户的 ci.yml 先检查、再 apply prod 的基础设施、再发布。
 # 源码在平台仓库的 ci/ 目录，平台发版时同步到 anerp-platform/ci 并打同样的版本标签。
 name: anerp deploy
 
@@ -36,13 +44,36 @@ on:
       node-version:
         type: string
         default: '22'
+      environment:
+        description: 环境名（dev、prod），用在跳过时的说明里：调用方仓库里部署角色的 secret 名（dev 是 AWS_DEPLOY_ROLE_ARN，prod 是 AWS_PROD_DEPLOY_ROLE_ARN）
+        type: string
+        default: dev
+      source-name:
+        description: 按版本标签发布：来源环境的前缀（如 acme-dev）。不构建，把它部署过的这个提交的镜像按 digest 复制过来；不填就是在 main 上构建并部署
+        type: string
+        default: ''
+      source-aws-region:
+        description: 来源环境的区域；不填就和 aws-region 一样
+        type: string
+        default: ''
+      check-only:
+        description: 和 source-name 一起：只检查来源环境成功发布过这个提交（镜像带 dev-ok-<SHA>，没有就失败），不复制、不发布
+        type: boolean
+        default: false
     secrets:
       ANERP_READ_TOKEN:
         description: 只读令牌：安装 @anerp-platform/* 的包（构建镜像和 anerp CLI）
         required: true
       AWS_DEPLOY_ROLE_ARN:
-        description: 账号初始化建的部署角色（只有 main 能扮演）
+        description: 账号初始化建的部署角色（只有 main 能扮演；prod 账号里只有版本标签能扮演）
         required: false
+      AWS_SOURCE_DEPLOY_ROLE_ARN:
+        description: 和 source-name 一起：来源环境（dev）的部署角色。不扮演它，只从 ARN 里取 dev 的账号 ID，拼出 dev 镜像仓库的地址
+        required: false
+    outputs:
+      ready:
+        description: AWS 初始化好了、这次运行了（check-only 时：来源环境成功发布过这个提交）；没初始化、跳过时是 false
+        value: ${{ jobs.deploy.outputs.ready }}
 
 permissions:
   contents: read
@@ -54,29 +85,55 @@ jobs:
     timeout-minutes: 60
     # 同一个环境一次只部署一个版本，后来的排队
     concurrency:
-      group: anerp-deploy-${{ inputs.name }}
+      group: anerp-deploy-${{ inputs.name }}${{ inputs.check-only && '-check' || '' }}
       cancel-in-progress: false
+    outputs:
+      ready: ${{ steps.bootstrap.outputs.ready }}
     env:
       NAME: ${{ inputs.name }}
       AWS_REGION: ${{ inputs.aws-region }}
       TAG: ${{ github.sha }}
       ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      SOURCE_NAME: ${{ inputs.source-name }}
+      SOURCE_AWS_REGION: ${{ inputs.source-aws-region || inputs.aws-region }}
+      SOURCE_ROLE_ARN: ${{ secrets.AWS_SOURCE_DEPLOY_ROLE_ARN }}
+      CHECK_ONLY: ${{ inputs.check-only }}
       # .npmrc 里 @anerp-platform 的 registry 用它认证；docker build 经 BuildKit secret 拿到它
       NODE_AUTH_TOKEN: ${{ secrets.ANERP_READ_TOKEN }}
     steps:
       - name: Check the AWS bootstrap
         id: bootstrap
         run: |
-          if [ "$GITHUB_REF" != refs/heads/main ]; then
+          if [ -n "$SOURCE_NAME" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/v*) ;;
+              *)
+                echo "::error::a release to ${ENVIRONMENT} only runs on version tags v* (its deploy role trusts only version tags); this run is on ${GITHUB_REF}."
+                exit 1
+                ;;
+            esac
+          elif [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::deploy only runs on main (the deploy role trusts only main); this run is on ${GITHUB_REF}."
             exit 1
           fi
           if [ -z "$ROLE_ARN" ]; then
-            echo "::notice::Skipped: AWS is not bootstrapped for this repository yet (secret AWS_DEPLOY_ROLE_ARN is not set). See docs/aws-bootstrap.md in the platform repository."
+            # 调用方仓库里的 secret 名：dev 不带环境名，其他环境带（prod：AWS_PROD_DEPLOY_ROLE_ARN）
+            prefix=$([ "$ENVIRONMENT" = dev ] || echo "$ENVIRONMENT" | tr 'a-z-' 'A-Z_' | sed 's/$/_/')
+            echo "::notice::Skipped: AWS is not bootstrapped for the ${ENVIRONMENT} environment of this repository yet (secret AWS_${prefix}DEPLOY_ROLE_ARN is not set). See docs/aws-bootstrap.md in the platform repository."
             echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [ -n "$SOURCE_NAME" ]; then
+            # dev 的镜像仓库地址：账号 ID 取自 dev 部署角色的 ARN（arn:aws:iam::<账号 ID>:role/…），workflow 里不写账号 ID
+            account=$(echo "$SOURCE_ROLE_ARN" | sed -n 's/^arn:aws[a-z-]*:iam::\([0-9]\{12\}\):role\/.*$/\1/p')
+            if [ -z "$account" ]; then
+              echo "::error::Cannot find ${SOURCE_NAME}'s images: the release needs ${SOURCE_NAME}'s deploy role ARN (secret AWS_DEPLOY_ROLE_ARN, passed as AWS_SOURCE_DEPLOY_ROLE_ARN) to know its account."
+              exit 1
+            fi
+            echo "source_registry=${account}.dkr.ecr.${SOURCE_AWS_REGION}.amazonaws.com" >> "$GITHUB_OUTPUT"
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
         if: steps.bootstrap.outputs.ready == 'true'
@@ -107,9 +164,44 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # 按版本标签发布：crane 按 digest 原样复制镜像（清单和层都不变）。二进制按固定的校验和核对后使用（不用第三方 action）
+      - name: Install crane
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME != '' && env.CHECK_ONLY != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=0.22.1
+          if [ "$(uname -m)" = aarch64 ]; then
+            arch=arm64; sha256=898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110
+          else
+            arch=x86_64; sha256=0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+          fi
+          archive="go-containerregistry_Linux_${arch}.tar.gz"
+          gh release download "v${version}" --repo google/go-containerregistry --dir "$RUNNER_TEMP" --pattern "$archive" || curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" "https://github.com/google/go-containerregistry/releases/download/v${version}/$archive"
+          (cd "$RUNNER_TEMP" && echo "${sha256}  ${archive}" | sha256sum -c - && tar -xzf "$archive" crane)
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # 来源（dev）的仓库在另一个账号：用 prod 部署角色的凭证登录，读的权限来自 dev 的仓库策略。crane 用 docker 的登录信息
+      - name: Log in to the source registry
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME != '' && env.CHECK_ONLY != 'true'
+        env:
+          SOURCE_REGISTRY: ${{ steps.bootstrap.outputs.source_registry }}
+        run: aws ecr get-login-password --region "$SOURCE_AWS_REGION" | docker login --username AWS --password-stdin "$SOURCE_REGISTRY"
+
+      # dev 成功发布过这个提交才发布：dev 的仓库里这个提交的镜像没有标记 dev-ok-<SHA> 就拒绝（check-only 只检查）；有就按 digest 复制到这个环境的仓库
+      - name: Images from the source environment
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME != ''
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SOURCE_REGISTRY: ${{ steps.bootstrap.outputs.source_registry }}
+        run: |
+          args=(--name "$NAME" --registry "$REGISTRY" --source-name "$SOURCE_NAME" --source-registry "$SOURCE_REGISTRY" --tag "$TAG")
+          if [ "$CHECK_ONLY" = true ]; then args+=(--check); fi
+          pnpm anerp deploy promote "${args[@]}"
+
       # 标签不可变：同一个提交重跑时镜像已经在 ECR 里（之前已经通过大小和扫描检查），直接部署
       - name: Images already pushed?
-        if: steps.bootstrap.outputs.ready == 'true'
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME == ''
         id: existing
         run: |
           if aws ecr describe-images --repository-name "${NAME}-api" --image-ids imageTag="$TAG" > /dev/null 2>&1 \
@@ -178,8 +270,12 @@ jobs:
             docker push --quiet "${REGISTRY}/${NAME}-${app}:${TAG}"
           done
 
+      # dev（构建的那条路）发布成功后给镜像加标记 dev-ok-<SHA>（--mark）；prod 不加
       - name: Release
-        if: steps.bootstrap.outputs.ready == 'true'
+        if: steps.bootstrap.outputs.ready == 'true' && env.CHECK_ONLY != 'true'
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: pnpm anerp deploy release --name "$NAME" --region "$AWS_REGION" --registry "$REGISTRY" --tag "$TAG"
+        run: |
+          args=(--name "$NAME" --region "$AWS_REGION" --registry "$REGISTRY" --tag "$TAG")
+          if [ -z "$SOURCE_NAME" ]; then args+=(--mark); fi
+          pnpm anerp deploy release "${args[@]}"
