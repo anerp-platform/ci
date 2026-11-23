@@ -23,9 +23,13 @@ on:
         description: 运行端到端冒烟（pnpm e2e）
         type: boolean
         default: true
+      terraform-version:
+        description: 校验 infra/envs/* 用的 Terraform 版本（和 infra.yml 的一致）
+        type: string
+        default: 1.15.5
     secrets:
       ANERP_READ_TOKEN:
-        description: 只读令牌：安装 @anerp-platform/* 的包、读插件仓库的平台文件
+        description: 只读令牌：安装 @anerp-platform/* 的包、读插件仓库的平台文件、拉平台的 Terraform 模块
         required: true
 
 permissions:
@@ -91,6 +95,56 @@ jobs:
         run: pnpm build
       - name: Typecheck
         run: pnpm typecheck
+
+      # 2b. 基础设施：每个 infra/envs/<环境>/ 都 terraform init（不连状态桶）和 validate，不用 AWS 凭证，AWS 初始化之前也跑（#271）。
+      #     infra.yml 在 AWS 初始化之前整个跳过；这里拦住缺了必填参数这类问题，升级 PR 留着它就不会自动合并。没有 infra/ 的项目跳过并说明
+      - name: Terraform environments
+        id: terraform
+        run: |
+          envs=()
+          for dir in infra/envs/*/; do
+            if compgen -G "${dir}*.tf" > /dev/null; then envs+=("${dir%/}"); fi
+          done
+          if [ ${#envs[@]} -eq 0 ]; then
+            echo "::notice::Skipped terraform validate: this project has no Terraform environments (infra/envs/<environment>/*.tf)."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Terraform environments: ${envs[*]}"
+            echo "dirs=${envs[*]}" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: hashicorp/setup-terraform@v4
+        if: steps.terraform.outputs.run == 'true'
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+      - name: Terraform validate
+        if: steps.terraform.outputs.run == 'true'
+        env:
+          DIRS: ${{ steps.terraform.outputs.dirs }}
+          TF_IN_AUTOMATION: 'true'
+          TF_INPUT: 'false'
+          # 和 infra.yml 一样：git 拉 github.com/anerp-platform/ 下的模块时带上只读令牌（只对这一步、经环境变量，不写 .gitconfig）
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.ANERP_READ_TOKEN }}@github.com/anerp-platform/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/anerp-platform/
+        run: |
+          # 模块和 provider 下载到工作区之外（.terraform/ 里是整个平台仓库，后面的步骤不该看到它），各环境共用下载好的 provider
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/terraform-plugins"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          failed=()
+          for dir in $DIRS; do
+            echo "::group::$dir"
+            export TF_DATA_DIR="$RUNNER_TEMP/terraform/${dir//\//-}"
+            if ! { terraform -chdir="$dir" init -backend=false -input=false -no-color > /dev/null && terraform -chdir="$dir" validate -no-color; }; then
+              failed+=("$dir")
+            fi
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::terraform validate failed in ${failed[*]} (see the log above); infra.yml fails the same way once AWS is bootstrapped."
+            exit 1
+          fi
 
       # 3. 平台规则：模块边界、写接口、Spec 对照、接口契约（7）、平台文件
       - name: anerp check

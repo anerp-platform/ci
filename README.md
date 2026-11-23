@@ -13,7 +13,7 @@ jobs:
 步骤依次执行，任一步失败即阻断：
 
 1. 安装依赖；
-2. lint、Prettier、构建、类型检查；
+2. lint、Prettier、构建、类型检查；每个 `infra/envs/<环境>/` 的 `terraform init -backend=false` 和 `terraform validate`（模块用只读令牌从平台仓库拉，不用 AWS 凭证，AWS 初始化之前也跑；没有 `infra/envs/` 的项目跳过并在日志里说明）；
 3. `anerp check`（含接口契约）；
 4. 单元测试和覆盖率，`domain/` 的变异测试（Stryker）；
 5. 迁移检查；
@@ -28,6 +28,7 @@ PR 和推到 main 时，单元测试只跑改动的包和经 package.json 依赖
 - `coverage-threshold`：覆盖率门槛，默认 80；
 - `mutation-threshold`：变异测试门槛，模块 `src/domain/` 的最低变异得分（%），默认 50；
 - `node-version`：默认 22；
+- `terraform-version`：校验 Terraform 用的版本，默认和 `infra.yml` 的一样；
 - `e2e`：是否运行端到端冒烟，默认运行。
 
 ## infra.yml
