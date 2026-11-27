@@ -4,10 +4,12 @@
 # 1. 构建 api、web 镜像（标签是 commit SHA，在 ARM 运行器上原生构建，和 Fargate 的 ARM64 一致）；
 # 2. 镜像大小上限（超过时列出和当前部署的镜像比增长最多的依赖）和 Trivy 扫描（高危及以上、有修复版本的阻断）；
 # 3. 推到 ECR；
-# 4. anerp deploy release：注册任务定义 → 迁移（失败就停，服务不更新）→ 冒烟账号 → 滚动更新 api、web、worker（断路器回滚）
+# 4. 等同一个提交的 infra apply 跑完（#306）：apply 和部署同时开始，没等它就会用旧的任务定义部署；apply 失败就停下，什么都不改。
+#    读运行记录要调用方的 deploy 任务有 actions: read，没有时说明一下照常部署；
+# 5. anerp deploy release：注册任务定义 → 迁移（失败就停，服务不更新）→ 冒烟账号 → 滚动更新 api、web、worker（断路器回滚）
 #    → 经 CloudFront 冒烟测试（没有 CloudFront 时在 VPC 里的一次性任务中经内部负载均衡做，日志里说明走哪条路；
 #    失败回滚到上一个任务定义，并发到环境的报警主题 <name>-alarms，#287）；
-# 5. 都通过了才给这两个镜像加上标记 dev-ok-<commit SHA>（--mark，#291）：只有它们能按版本标签发布到 prod。失败的发布不加。
+# 6. 都通过了才给这两个镜像加上标记 dev-ok-<commit SHA>（--mark，#291）：只有它们能按版本标签发布到 prod。失败的发布不加。
 # AWS 凭证经 GitHub OIDC 扮演账号初始化建的部署角色（只信任 main，权限按资源收窄），仓库里不存 AWS 密钥；
 # 仓库还没有部署角色的 secret 时跳过并在日志里说明。
 #
@@ -57,6 +59,10 @@ on:
         description: 来源环境的区域；不填就和 aws-region 一样
         type: string
         default: ''
+      infra-workflow:
+        description: 客户项目里 apply 的 workflow 文件名；部署前等它在同一个提交上的运行跑完
+        type: string
+        default: infra.yml
       check-only:
         description: 和 source-name 一起：只检查来源环境成功发布过这个提交（镜像带 dev-ok-<SHA>，没有就失败），不复制、不发布
         type: boolean
@@ -76,14 +82,14 @@ on:
         description: AWS 初始化好了、这次运行了（check-only 时：来源环境成功发布过这个提交）；没初始化、跳过时是 false
         value: ${{ jobs.deploy.outputs.ready }}
 
-permissions:
-  contents: read
-  id-token: write
+# 不声明 permissions：用调用方 deploy 任务给的（contents: read、id-token: write；dev 还有 actions: read，部署前读同一个提交的 infra 运行）。
+# 可复用 workflow 要的权限比调用方给的多时整个运行失败，所以这里不加 actions: read：没给它的项目照常部署，只是不等 apply（#306）
 
 jobs:
   deploy:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
+    # 构建、等 apply（最多 30 分钟）、迁移、滚动更新、冒烟
+    timeout-minutes: 90
     # 同一个环境一次只部署一个版本，后来的排队
     concurrency:
       group: anerp-deploy-${{ inputs.name }}${{ inputs.check-only && '-check' || '' }}
@@ -270,6 +276,22 @@ jobs:
           for app in api web; do
             docker push --quiet "${REGISTRY}/${NAME}-${app}:${TAG}"
           done
+
+      # 推到 main 时 infra.yml 和部署同时开始：等这个提交的 apply 跑完再部署，部署用的是 Terraform 写的最新任务定义（#306）。
+      # 放在构建之后，构建和 apply 同时进行。prod 不用等：ci.yml 先 apply prod 的基础设施再发布
+      - name: Wait for the infra apply of this commit
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INFRA_WORKFLOW: ${{ inputs.infra-workflow }}
+        run: pnpm anerp deploy wait-infra --repo "$GITHUB_REPOSITORY" --sha "$TAG" --workflow "$INFRA_WORKFLOW"
+
+      # 等过 apply 之后凭证可能快到期了（默认一小时）：重新扮演一次部署角色
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: steps.bootstrap.outputs.ready == 'true' && env.SOURCE_NAME == ''
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
 
       # dev（构建的那条路）发布成功后给镜像加标记 dev-ok-<SHA>（--mark）；prod 不加
       - name: Release
