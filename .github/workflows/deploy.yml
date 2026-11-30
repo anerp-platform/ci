@@ -1,6 +1,7 @@
 # anerp 客户项目部署到 dev（可复用 workflow）。客户项目的 .github/workflows/ci.yml 在 main 上的检查通过后用
 #   uses: anerp-platform/ci/.github/workflows/deploy.yml@v<平台版本>
 # 调用它（#13 决定 102）：
+# 0. main 上已经有更新的提交时跳过（#318）：main 上的检查不排队，后推的提交可能先部署，旧的不能再盖上去；
 # 1. 构建 api、web 镜像（标签是 commit SHA，在 ARM 运行器上原生构建，和 Fargate 的 ARM64 一致）；
 # 2. 镜像大小上限（超过时列出和当前部署的镜像比增长最多的依赖）和 Trivy 扫描（高危及以上、有修复版本的阻断）；
 # 3. 推到 ECR；
@@ -111,6 +112,8 @@ jobs:
     steps:
       - name: Check the AWS bootstrap
         id: bootstrap
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -n "$SOURCE_NAME" ]; then
             case "$GITHUB_REF" in
@@ -130,6 +133,16 @@ jobs:
             echo "::notice::Skipped: AWS is not bootstrapped for the ${ENVIRONMENT} environment of this repository yet (secret AWS_${prefix}DEPLOY_ROLE_ARN is not set). See docs/aws-bootstrap.md in the platform repository."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if [ -z "$SOURCE_NAME" ]; then
+            # main 上的检查不排队（#318）：后推的提交可能先通过检查、先部署。main 已经不在这个提交上时跳过，
+            # 由更新的那次运行部署，dev 不会退回旧版本。同一个环境的部署一次一个（下面的并发组），所以在开始时看一次就够
+            head=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+            if [ "$head" != "$TAG" ]; then
+              echo "::notice::Skipped: main has moved on to ${head}; its run deploys that commit, so dev does not go back to this older one."
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           if [ -n "$SOURCE_NAME" ]; then
             # dev 的镜像仓库地址：账号 ID 取自 dev 部署角色的 ARN（arn:aws:iam::<账号 ID>:role/…），workflow 里不写账号 ID

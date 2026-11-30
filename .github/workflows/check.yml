@@ -154,7 +154,8 @@ jobs:
           ANERP_READ_TOKEN: ${{ secrets.ANERP_READ_TOKEN }}
 
       # 4. 单元测试与覆盖率、domain/ 的变异测试。PR 和推到 main 只跑受影响的部分（和基准提交比较）；
-      #    定时、推版本标签、手动运行时没有基准，跑全部。基准提交不在历史里（如强制推送）时也跑全部
+      #    定时、推版本标签、手动运行时没有基准，跑全部。基准提交不在历史里（如强制推送）时也跑全部。
+      #    变异测试推到分支（main）时不跑：同样的改动在 PR 上测过，每晚的全量运行兜底（#317）
       - name: Test scope
         id: scope
         run: |
@@ -179,12 +180,29 @@ jobs:
         env:
           BASE: ${{ steps.scope.outputs.base }}
           ANERP_COVERAGE_THRESHOLD: ${{ inputs.coverage-threshold }}
+      # 增量结果：沿用上次的变异结果，只重测改过的代码或被改过的测试覆盖的变异；全量运行全部重测并重写它。
+      # PR 能取到 main 上每晚全量运行存的结果和本 PR 之前的结果
+      - name: Restore mutation results
+        if: github.event_name != 'push' || github.ref_type != 'branch'
+        uses: actions/cache/restore@v6
+        with:
+          path: reports/mutation/incremental
+          key: mutation-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mutation-${{ runner.os }}-
       - name: Mutation tests
         id: mutation
+        if: github.event_name != 'push' || github.ref_type != 'branch'
         run: pnpm anerp mutate --threshold "$THRESHOLD" ${BASE:+--base "$BASE"}
         env:
           BASE: ${{ steps.scope.outputs.base }}
           THRESHOLD: ${{ inputs.mutation-threshold }}
+      # 有变异没被发现时也保存：结果本身是对的，下次不用重测
+      - name: Save mutation results
+        if: always() && (steps.mutation.outcome == 'success' || steps.mutation.outcome == 'failure')
+        uses: actions/cache/save@v6
+        with:
+          path: reports/mutation/incremental
+          key: mutation-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload mutation report
         if: failure() && steps.mutation.outcome == 'failure'
         uses: actions/upload-artifact@v7
